@@ -1,6 +1,10 @@
 """教材用の小さなチーム共有ファイルのアプリ（架空データ・ローカル演習専用）。
 
-この main ブランチは、脆弱性のある構成をわざと残している。
+この solution ブランチは、4つの層を修正した構成。
+  層1（構成）  ：チームの作成・変更で公開範囲は private だけを受け付ける
+  層2（権限）  ：ファイルの一覧・読み取りはチームのメンバーだけ（公開範囲は読み取り権限を与えない）
+  層3（既存）  ：db/02_close_public_teams.sql が初期化時に既存の public チームを private へ切り替える
+  層4（記録）  ：ファイルの一覧・読み取りの許可・拒否を、中身や氏名を含めずに lab_file_access_log へ記録する
 """
 import os
 
@@ -10,7 +14,7 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 SERVICE = "jusnity-team-share-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 MAX_ID = 2147483647
 
@@ -57,17 +61,30 @@ def get_team(conn, team_id):
     ).fetchone()
 
 
-def normalize_visibility(value):
-    return ("private" if value is None else value).strip().lower()
+def enforce_private_only(value):
+    """層1：公開範囲は private だけを受け付ける（許可リスト）。public・表記ゆれ・別名はすべて拒否する。"""
+    vis = "private" if value is None else value.strip().lower()
+    if vis != "private":
+        raise HTTPException(status_code=403, detail="only_private_teams_allowed")
+    return vis
 
 
-def can_read_team_files(conn, account, team):
-    if not account["is_internal"]:
-        return False
-    # 公開（public）のチームなら、組織内のアカウントは誰でもファイルを読める
-    if team["visibility"] == "public":
-        return True
-    return is_member(conn, team["team_id"], account["account_id"])
+def member_can_read(conn, account, team_id):
+    """層2：ファイルを読めるのは、組織内のアカウントで、かつそのチームのメンバーだけ（拒否が既定）。
+    チームの公開範囲（visibility）は判定に使わない。"""
+    if account is None or team_id is None:
+        return False, False
+    member = is_member(conn, team_id, account["account_id"])
+    return bool(account["is_internal"] and member), member
+
+
+def log_access(conn, actor_id, team_id, file_id, endpoint_kind, decision, was_member):
+    """層4：許可・拒否の両方を記録する。ファイルの中身・ファイル名・氏名・Bearer 値は書かない。"""
+    conn.execute(
+        "INSERT INTO lab_file_access_log (actor_account_id, team_id, file_id, endpoint_kind, decision, actor_was_member) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        (actor_id, team_id, file_id, endpoint_kind, decision, was_member),
+    )
 
 
 class TeamCreate(BaseModel):
@@ -118,10 +135,7 @@ def list_teams(authorization: str | None = Header(default=None)):
 def create_team(body: TeamCreate, authorization: str | None = Header(default=None)):
     with db() as conn:
         acc = require_internal(conn, authorization)
-        vis = normalize_visibility(body.visibility)
-        if vis not in ("public", "private"):
-            raise HTTPException(status_code=422, detail="invalid_visibility")
-        # 作成時に public をそのまま選べる（作成者に任されている）
+        vis = enforce_private_only(body.visibility)
         with conn.transaction():
             team = conn.execute(
                 "INSERT INTO lab_teams (team_name, owner_account_id, visibility) VALUES (%s, %s, %s) "
@@ -148,9 +162,7 @@ def update_team(
             raise HTTPException(status_code=404, detail="not_found")
         if team["owner_account_id"] != acc["account_id"]:
             raise HTTPException(status_code=403, detail="owner_only")
-        vis = normalize_visibility(body.visibility)
-        if vis not in ("public", "private"):
-            raise HTTPException(status_code=422, detail="invalid_visibility")
+        vis = enforce_private_only(body.visibility)
         return conn.execute(
             "UPDATE lab_teams SET visibility = %s WHERE team_id = %s RETURNING team_id, team_name, visibility",
             (vis, team_id),
@@ -160,14 +172,17 @@ def update_team(
 @app.get("/api/teams/{team_id}/files")
 def list_files(team_id: int = Path(ge=1, le=MAX_ID), authorization: str | None = Header(default=None)):
     with db() as conn:
+        team = get_team(conn, team_id)
+        known_team_id = team["team_id"] if team else None
         acc = current_account(conn, authorization)
         if acc is None:
+            log_access(conn, None, known_team_id, None, "file_list", "denied_unauthenticated", False)
             raise HTTPException(status_code=401, detail="authentication_required")
-        team = get_team(conn, team_id)
-        if team is None:
+        allowed, member = member_can_read(conn, acc, known_team_id)
+        log_access(conn, acc["account_id"], known_team_id, None, "file_list", "allowed" if allowed else "denied", member)
+        if not allowed:
+            # メンバー以外には、チームが存在するかどうかも区別させない
             raise HTTPException(status_code=404, detail="not_found")
-        if not can_read_team_files(conn, acc, team):
-            raise HTTPException(status_code=403, detail="forbidden")
         files = conn.execute(
             "SELECT file_id, file_name, contains_personal_data FROM lab_files WHERE team_id = %s ORDER BY file_id",
             (team_id,),
@@ -178,16 +193,18 @@ def list_files(team_id: int = Path(ge=1, le=MAX_ID), authorization: str | None =
 @app.get("/api/files/{file_id}")
 def read_file(file_id: int = Path(ge=1, le=MAX_ID), authorization: str | None = Header(default=None)):
     with db() as conn:
-        acc = current_account(conn, authorization)
-        if acc is None:
-            raise HTTPException(status_code=401, detail="authentication_required")
         f = conn.execute(
             "SELECT file_id, team_id, file_name, content_text FROM lab_files WHERE file_id = %s",
             (file_id,),
         ).fetchone()
-        if f is None:
+        known_team_id = f["team_id"] if f else None
+        acc = current_account(conn, authorization)
+        if acc is None:
+            log_access(conn, None, known_team_id, file_id, "file_read", "denied_unauthenticated", False)
+            raise HTTPException(status_code=401, detail="authentication_required")
+        allowed, member = member_can_read(conn, acc, known_team_id)
+        log_access(conn, acc["account_id"], known_team_id, file_id, "file_read", "allowed" if allowed else "denied", member)
+        if not allowed:
+            # メンバー以外には、ファイルが存在するかどうかも区別させない
             raise HTTPException(status_code=404, detail="not_found")
-        team = get_team(conn, f["team_id"])
-        if not can_read_team_files(conn, acc, team):
-            raise HTTPException(status_code=403, detail="forbidden")
         return f

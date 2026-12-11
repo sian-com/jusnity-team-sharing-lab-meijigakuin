@@ -1,4 +1,4 @@
-name: jusnity-lab-d105-main
+name: jusnity-lab-d105-solution
 
 services:
   db:
@@ -9,6 +9,7 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+      - ./db/02_close_public_teams.sql:/docker-entrypoint-initdb.d/02_close_public_teams.sql:ro
     healthcheck:
       # 初期化中の一時サーバーは TCP を待ち受けないため、127.0.0.1 で確かめると初期化の完了後にだけ healthy になる
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_share"]
