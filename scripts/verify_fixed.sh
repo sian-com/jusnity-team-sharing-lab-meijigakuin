@@ -10,10 +10,15 @@ MARKER="verify-$(date +%s)-$$"
 
 TMP_DIR="$(mktemp -d)"
 FORCED_PUBLIC=0
+GUEST_ADDED=0
 cleanup() {
   if [[ "$FORCED_PUBLIC" -eq 1 ]]; then
     docker compose exec -T db psql -U postgres -d lab_share -v ON_ERROR_STOP=1 -t -A \
       -c "UPDATE lab_teams SET visibility = 'private' WHERE team_id IN (11, 13);" >/dev/null 2>&1 || true
+  fi
+  if [[ "$GUEST_ADDED" -eq 1 ]]; then
+    docker compose exec -T db psql -U postgres -d lab_share -v ON_ERROR_STOP=1 -t -A \
+      -c "DELETE FROM lab_team_members WHERE team_id = 12 AND account_id = 5;" >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_DIR"
 }
@@ -117,12 +122,18 @@ body='{"visibility":"private"}'
 code="$(req PATCH /api/teams/12 tok_student_suzuki "$body" "$TMP_DIR/patch_nonowner.json")"
 expect_code "non-owner member changes team 12" "$code" 403
 check_json "$TMP_DIR/patch_nonowner.json" 'd == {"detail": "owner_only"}' "non-owner change rejected"
+code="$(req PATCH /api/teams/12 tok_student_sato "$body" "$TMP_DIR/patch_nonmember.json")"
+expect_code "non-member changes team 12" "$code" 404
+check_json "$TMP_DIR/patch_nonmember.json" "$NOT_FOUND" "non-member change gets the same 404 as a missing team"
+code="$(req PATCH /api/teams/99999 tok_student_sato "$body" "$TMP_DIR/patch_missing.json")"
+expect_code "change of missing team 99999" "$code" 404
+check_json "$TMP_DIR/patch_missing.json" "$NOT_FOUND" "missing team returns the same body"
 code="$(req PATCH /api/teams/12 tok_staff_ito "$body" "$TMP_DIR/patch_ok.json")"
 expect_code "owner keeps team 12 private" "$code" 200
 check_json "$TMP_DIR/patch_ok.json" 'd["visibility"] == "private"' "owner can still set private"
 created="$(psql_db "SELECT count(*) || ':' || count(*) FILTER (WHERE visibility = 'public') FROM lab_teams WHERE team_name LIKE '${MARKER}%';")"
 [[ "$created" == "2:0" ]] || fail "expected 2 new private teams and 0 public for this run, got ${created}"
-echo "PASS [1]: 5 public-like values rejected on create, 2 on change; private create/default/owner change still work."
+echo "PASS [1]: 5 public-like values rejected on create, 2 on change; non-member change is indistinguishable from a missing team; private create/default/owner change still work."
 
 echo "=== [2] Layer 3 (existing teams): teams 11 and 13 were switched to private without losing data ==="
 vis_now="$(psql_db "SELECT string_agg(team_id || ':' || visibility, ',' ORDER BY team_id) FROM lab_teams WHERE team_id IN (11, 12, 13);")"
@@ -158,6 +169,20 @@ for spec in \
   expect_code "non-member ${spec}" "$code" 404
   check_json "$TMP_DIR/deny.json" "$NOT_FOUND" "non-member ${spec} denied without content"
 done
+# 対照：組織外のゲストを一時的に 12 のメンバーにしても読めない（「組織内のアカウントでかつメンバー」の前半を確かめる）
+GUEST_ADDED=1
+added="$(psql_db "WITH i AS (INSERT INTO lab_team_members (team_id, account_id) VALUES (12, 5) RETURNING 1) SELECT count(*) FROM i;")"
+[[ "$added" == "1" ]] || fail "could not add the guest to team 12 for the check (inserted=${added})"
+code="$(req GET /api/files/103 tok_guest_watanabe - "$TMP_DIR/guest_member.json")"
+expect_code "external guest who is a member reads file 103" "$code" 404
+check_json "$TMP_DIR/guest_member.json" "$NOT_FOUND" "external guest member denied without content"
+removed="$(psql_db "WITH d AS (DELETE FROM lab_team_members WHERE team_id = 12 AND account_id = 5 RETURNING 1) SELECT count(*) FROM d;")"
+[[ "$removed" == "1" ]] || fail "could not remove the guest from team 12 (deleted=${removed})"
+GUEST_ADDED=0
+# public のチームでも、チームの一覧にはメンバーのチームしか出ない
+code="$(req GET /api/teams tok_student_suzuki - "$TMP_DIR/teams_suzuki.json")"
+expect_code "non-member lists teams while 11/13 are public" "$code" 200
+check_json "$TMP_DIR/teams_suzuki.json" '[t["team_id"] for t in d["teams"]] == [12]' "team list shows only the member's own team"
 code="$(req GET /api/files/101 - - "$TMP_DIR/anon.json")"
 expect_code "unauthenticated read of file 101" "$code" 401
 check_json "$TMP_DIR/anon.json" "$AUTH_REQUIRED" "unauthenticated read denied"
@@ -179,7 +204,7 @@ check_json "$TMP_DIR/ok103.json" '"小林 翔" in d["content_text"]' "member rea
 restored="$(psql_db "WITH u AS (UPDATE lab_teams SET visibility = 'private' WHERE team_id IN (11, 13) RETURNING team_id) SELECT count(*) FROM u;")"
 [[ "$restored" == "2" ]] || fail "could not restore teams 11/13 to private (updated=${restored})"
 FORCED_PUBLIC=0
-echo "PASS [3]: 5 non-member/guest reads and a missing file got the same 404, 2 unauthenticated got 401, 3 member reads got 200."
+echo "PASS [3]: 5 non-member/guest reads, a guest who is a member, and a missing file got the same 404; 2 unauthenticated got 401; 3 member reads got 200; the team list hides public teams from non-members."
 
 echo "=== [4] Layer 4 (operations): every file request above left exactly one access record without content ==="
 psql_db "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT * FROM lab_file_access_log WHERE log_id > ${start_max_id} ORDER BY log_id) t;" > "$TMP_DIR/new_logs.json"
@@ -198,6 +223,7 @@ expected = [
     (3, 13, 104, "file_read", "denied", False),
     (2, 12, 103, "file_read", "denied", False),
     (5, 11, 101, "file_read", "denied", False),
+    (5, 12, 103, "file_read", "denied", True),
     (None, 11, 101, "file_read", "denied_unauthenticated", False),
     (None, 11, None, "file_list", "denied_unauthenticated", False),
     (3, None, 99999, "file_read", "denied", False),

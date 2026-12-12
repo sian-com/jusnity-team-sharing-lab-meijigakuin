@@ -116,14 +116,14 @@ def me(authorization: str | None = Header(default=None)):
 def list_teams(authorization: str | None = Header(default=None)):
     with db() as conn:
         acc = require_internal(conn, authorization)
+        # 一覧に出すのは自分がメンバーのチームだけ（公開範囲でチーム名や存在を見せない）
         rows = conn.execute(
             """
             SELECT t.team_id, t.team_name, t.visibility,
                    EXISTS (SELECT 1 FROM lab_team_members m
                            WHERE m.team_id = t.team_id AND m.account_id = %s) AS is_member
             FROM lab_teams t
-            WHERE t.visibility = 'public'
-               OR EXISTS (SELECT 1 FROM lab_team_members m WHERE m.team_id = t.team_id AND m.account_id = %s)
+            WHERE EXISTS (SELECT 1 FROM lab_team_members m WHERE m.team_id = t.team_id AND m.account_id = %s)
             ORDER BY t.team_id
             """,
             (acc["account_id"], acc["account_id"]),
@@ -158,7 +158,8 @@ def update_team(
     with db() as conn:
         acc = require_internal(conn, authorization)
         team = get_team(conn, team_id)
-        if team is None:
+        # メンバー以外には、チームが存在するかどうかも区別させない（存在しない ID と同じ 404）
+        if team is None or not is_member(conn, team_id, acc["account_id"]):
             raise HTTPException(status_code=404, detail="not_found")
         if team["owner_account_id"] != acc["account_id"]:
             raise HTTPException(status_code=403, detail="owner_only")
