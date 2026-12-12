@@ -20,6 +20,10 @@ cleanup() {
     docker compose exec -T db psql -U postgres -d lab_share -v ON_ERROR_STOP=1 -t -A \
       -c "DELETE FROM lab_team_members WHERE team_id = 12 AND account_id = 5;" >/dev/null 2>&1 || true
   fi
+  # 層1を戻して試したときなど、この実行が public で作ってしまったチームを private に戻す
+  # （メンバーや記録が参照するので消さない。次の実行の [2] を、残ったチームのせいで落とさないため）
+  docker compose exec -T db psql -U postgres -d lab_share -v ON_ERROR_STOP=1 -t -A \
+    -c "UPDATE lab_teams SET visibility = 'private' WHERE team_name LIKE '${MARKER}%' AND visibility <> 'private';" >/dev/null 2>&1 || true
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -138,8 +142,9 @@ echo "PASS [1]: 5 public-like values rejected on create, 2 on change; non-member
 echo "=== [2] Layer 3 (existing teams): teams 11 and 13 were switched to private without losing data ==="
 vis_now="$(psql_db "SELECT string_agg(team_id || ':' || visibility, ',' ORDER BY team_id) FROM lab_teams WHERE team_id IN (11, 12, 13);")"
 [[ "$vis_now" == "11:private,12:private,13:private" ]] || fail "unexpected visibility of seeded teams: ${vis_now}"
-all_public="$(psql_db "SELECT count(*) FROM lab_teams WHERE visibility = 'public';")"
-[[ "$all_public" == "0" ]] || fail "expected no public team at all, got ${all_public}"
+# 見るのは初期データのチーム（team_id < 1000）だけ。アプリで作ったチーム（1000 以降）は [1] がこの実行の分を見る
+seeded_public="$(psql_db "SELECT count(*) FROM lab_teams WHERE visibility = 'public' AND team_id < 1000;")"
+[[ "$seeded_public" == "0" ]] || fail "expected no public seeded team (team_id < 1000), got ${seeded_public}"
 history="$(psql_db "SELECT string_agg(team_id || ':' || old_visibility || '>' || new_visibility, ',' ORDER BY team_id) FROM lab_team_visibility_changes;")"
 [[ "$history" == "11:public>private,13:public>private" ]] || fail "unexpected visibility change history: ${history}"
 kept="$(psql_db "SELECT (SELECT count(*) FROM lab_team_members WHERE team_id IN (11, 13)) || ':' || (SELECT count(*) FROM lab_files WHERE team_id IN (11, 13));")"
