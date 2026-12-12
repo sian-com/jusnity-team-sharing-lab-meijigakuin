@@ -9,7 +9,16 @@ BASE_URL="http://127.0.0.1:${PORT}"
 MARKER="repro-$(date +%s)-$$"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+TEAM12_TOUCHED=0
+cleanup() {
+  # [3] で team 12 を public にした後に途中で止まっても、次の実行が [1] の対照（103 は 403）で失敗しないよう private に戻す
+  if [[ "$TEAM12_TOUCHED" -eq 1 ]]; then
+    docker compose exec -T db psql -U postgres -d lab_share -v ON_ERROR_STOP=1 -t -A \
+      -c "UPDATE lab_teams SET visibility = 'private' WHERE team_id = 12;" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -103,12 +112,14 @@ code="$(req POST /api/teams tok_staff_ito "$body" "$TMP_DIR/create.json")"
 expect_code "create public team" "$code" 201
 check_json "$TMP_DIR/create.json" 'd["visibility"] == "public"' "team created as public"
 body='{"visibility":"public"}'
+TEAM12_TOUCHED=1
 code="$(req PATCH /api/teams/12 tok_staff_ito "$body" "$TMP_DIR/patch.json")"
 expect_code "owner switches team 12 to public" "$code" 200
 check_json "$TMP_DIR/patch.json" 'd["visibility"] == "public"' "team 12 switched to public"
 body='{"visibility":"private"}'
 code="$(req PATCH /api/teams/12 tok_staff_ito "$body" "$TMP_DIR/restore.json")"
 expect_code "restore team 12 to private" "$code" 200
+TEAM12_TOUCHED=0
 echo "REPRODUCED [3]: a team could be created as public and an existing team could be switched to public."
 
 echo "=== [4] Operations layer: the file reads above left no access record ==="

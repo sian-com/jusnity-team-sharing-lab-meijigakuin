@@ -52,7 +52,7 @@ INSERT INTO lab_accounts (account_id, display_name, account_kind, is_internal, s
 
 -- 既存のチーム。11 と 13 は「公開（public）」で作られたまま残っている
 INSERT INTO lab_teams (team_id, team_name, owner_account_id, visibility, created_at) VALUES
-    (11, 'サンプルゼミ連絡（2022年度）',     1, 'public',  '2022-03-01T09:00:00+09:00'),
+    (11, 'サンプルゼミ連絡（2022年度）',     1, 'public',  '2022-04-04T09:00:00+09:00'),
     (12, 'サンプル研究室 面談',               4, 'private', '2023-04-01T09:00:00+09:00'),
     (13, 'サンプル課外活動 連絡（2023年度）', 4, 'public',  '2023-05-01T09:00:00+09:00');
 
